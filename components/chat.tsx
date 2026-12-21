@@ -17,10 +17,14 @@ import {
   StopIcon,
   TrashIcon,
 } from "@/components/icons";
+import { ModelLoader } from "@/components/model-loader";
 import {
+  getEngineServerStatusSnapshot,
+  getEngineStatusSnapshot,
   isAbortError,
   preloadEngine,
   streamReply,
+  subscribeEngineStatus,
   type ChatMessage,
 } from "@/lib/engine";
 import {
@@ -69,6 +73,11 @@ export function Chat() {
     getChatStateSnapshot,
     getChatServerSnapshot,
   );
+  const engineStatus = useSyncExternalStore(
+    subscribeEngineStatus,
+    getEngineStatusSnapshot,
+    getEngineServerStatusSnapshot,
+  );
 
   const [draft, setDraft] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
@@ -92,6 +101,13 @@ export function Chat() {
     ? (sessions.find((session) => session.id === activeId) ?? null)
     : null;
   const messages = activeSession?.messages ?? NO_MESSAGES;
+  const isEngineReady = engineStatus.phase === "ready";
+  const composerPlaceholder =
+    engineStatus.phase === "error"
+      ? "Model unavailable"
+      : isEngineReady
+        ? "Message…"
+        : "Preparing the local model…";
 
   const focusComposer = () => {
     if (typeof window === "undefined") return;
@@ -107,9 +123,7 @@ export function Chat() {
   }, []);
 
   useEffect(() => {
-    void preloadEngine().catch((error: unknown) => {
-      console.warn("[tiny] Model preload failed:", error);
-    });
+    void preloadEngine().catch(() => undefined);
   }, []);
 
   useEffect(() => {
@@ -197,7 +211,13 @@ export function Chat() {
 
   const sendMessage = async (rawText: string) => {
     const text = rawText.trim();
-    if (!text || busyRef.current) return;
+    if (
+      !text ||
+      busyRef.current ||
+      getEngineStatusSnapshot().phase !== "ready"
+    ) {
+      return;
+    }
 
     const now = currentTime();
     const targetSession = activeId
@@ -412,9 +432,13 @@ export function Chat() {
     setAnnouncement("Chat deleted.");
   };
 
+  const retryModel = () => {
+    void preloadEngine().catch(() => undefined);
+  };
+
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!isStreaming) {
+    if (!isStreaming && isEngineReady) {
       void sendMessage(draft);
     }
   };
@@ -423,7 +447,7 @@ export function Chat() {
     const composing = event.nativeEvent.isComposing || event.keyCode === 229;
     if (event.key === "Enter" && !event.shiftKey && !composing) {
       event.preventDefault();
-      if (!isStreaming) {
+      if (!isStreaming && isEngineReady) {
         void sendMessage(draft);
       }
     }
@@ -522,6 +546,7 @@ export function Chat() {
                 ))}
               </ol>
             ) : null}
+            <ModelLoader status={engineStatus} onRetry={retryModel} />
           </main>
 
           <footer className="composer-area">
@@ -545,7 +570,7 @@ export function Chat() {
                   value={draft}
                   onChange={(event) => setDraft(event.target.value)}
                   onKeyDown={handleKeyDown}
-                  placeholder="Message…"
+                  placeholder={composerPlaceholder}
                   autoComplete="off"
                   enterKeyHint="send"
                   spellCheck
@@ -576,7 +601,7 @@ export function Chat() {
                     <button
                       type="submit"
                       className="send-button"
-                      disabled={!draft.trim()}
+                      disabled={!draft.trim() || !isEngineReady}
                       aria-label="Send message"
                       title="Send"
                     >

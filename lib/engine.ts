@@ -1,7 +1,19 @@
 import { Tokenizer } from "@huggingface/tokenizers";
-import { WebGPUModel } from "@/lib/webgpu/model";
+import {
+  fetchModelManifest,
+  loadModelAssets,
+  type ModelLoadProgress,
+} from "@/lib/model-assets";
+import { requestWebGPUAdapter, WebGPUModel } from "@/lib/webgpu/model";
 
 export type ChatRole = "user" | "assistant";
+
+export type EngineStatus =
+  | { phase: "starting" }
+  | ({ phase: "downloading" } & ModelLoadProgress)
+  | { phase: "preparing" }
+  | { phase: "ready" }
+  | { phase: "error"; message: string };
 
 export type MessageStatus = "pending" | "streaming" | "complete" | "stopped";
 
@@ -30,7 +42,7 @@ const REPETITION_PENALTY = 1.2;
 const NO_REPEAT_NGRAM = 4;
 const IM_START_ID = 2;
 const IM_END_ID = 3;
-const TOKENIZER_URL = "/models/tokenizer.json";
+const INITIAL_STATUS: EngineStatus = { phase: "starting" };
 
 interface TokenizerAssets {
   tokenizer: Tokenizer;
@@ -48,6 +60,29 @@ interface FittedPrompt {
 }
 
 let assetsPromise: Promise<EngineAssets> | null = null;
+let loadAttempt = 0;
+let engineStatus: EngineStatus = INITIAL_STATUS;
+const engineStatusListeners = new Set<() => void>();
+
+function setEngineStatus(status: EngineStatus): void {
+  engineStatus = status;
+  for (const listener of engineStatusListeners) listener();
+}
+
+export function subscribeEngineStatus(listener: () => void): () => void {
+  engineStatusListeners.add(listener);
+  return () => {
+    engineStatusListeners.delete(listener);
+  };
+}
+
+export function getEngineStatusSnapshot(): EngineStatus {
+  return engineStatus;
+}
+
+export function getEngineServerStatusSnapshot(): EngineStatus {
+  return INITIAL_STATUS;
+}
 
 function createAbortError(): DOMException {
   return new DOMException("Generation stopped.", "AbortError");
@@ -69,45 +104,81 @@ export function isAbortError(error: unknown): boolean {
   );
 }
 
-async function loadTokenizer(): Promise<TokenizerAssets> {
-  const response = await fetch(TOKENIZER_URL);
-  if (!response.ok) {
+function createTokenizerAssets(data: Uint8Array<ArrayBuffer>): TokenizerAssets {
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(data));
+    const tokenizer = new Tokenizer(parsed as object, {});
+    const roleIds = {
+      user: tokenizer.encode("user\n", { add_special_tokens: false }).ids,
+      assistant: tokenizer.encode("assistant\n", { add_special_tokens: false }).ids,
+    };
+    const newlineIds = tokenizer.encode("\n", { add_special_tokens: false }).ids;
+
+    if (
+      newlineIds.length !== 1 ||
+      tokenizer.token_to_id("<|im_start|>") !== IM_START_ID ||
+      tokenizer.token_to_id("<|im_end|>") !== IM_END_ID
+    ) {
+      throw new Error("Could not load the tokenizer.");
+    }
+
+    return { tokenizer, roleIds, newlineId: newlineIds[0] };
+  } catch {
     throw new Error("Could not load the tokenizer.");
   }
-
-  const data: unknown = await response.json();
-  const tokenizer = new Tokenizer(data as object, {});
-  const roleIds = {
-    user: tokenizer.encode("user\n", { add_special_tokens: false }).ids,
-    assistant: tokenizer.encode("assistant\n", { add_special_tokens: false }).ids,
-  };
-  const newlineIds = tokenizer.encode("\n", { add_special_tokens: false }).ids;
-
-  if (
-    newlineIds.length !== 1 ||
-    tokenizer.token_to_id("<|im_start|>") !== IM_START_ID ||
-    tokenizer.token_to_id("<|im_end|>") !== IM_END_ID
-  ) {
-    throw new Error("Could not load the tokenizer.");
-  }
-
-  return { tokenizer, roleIds, newlineId: newlineIds[0] };
 }
 
-function loadAssets(): Promise<EngineAssets> {
+function loadErrorMessage(error: unknown): string {
+  if (
+    error instanceof Error &&
+    error.message.length > 0 &&
+    error.message.length <= 120
+  ) {
+    return error.message;
+  }
+  return "Could not load the model.";
+}
+
+async function loadAssets(attempt: number): Promise<EngineAssets> {
+  setEngineStatus({ phase: "starting" });
+  const manifest = await fetchModelManifest();
+  const adapter = await requestWebGPUAdapter();
+  const loaded = await loadModelAssets(manifest, (progress) => {
+    if (loadAttempt !== attempt) return;
+    setEngineStatus({ phase: "downloading", ...progress });
+  });
+
+  if (loadAttempt !== attempt) {
+    throw new Error("Model load was superseded.");
+  }
+
+  setEngineStatus({ phase: "preparing" });
+  const tokenizerAssets = createTokenizerAssets(loaded.tokenizer);
+  const model = await WebGPUModel.load(adapter, loaded.weights);
+
+  if (loadAttempt === attempt) {
+    setEngineStatus({ phase: "ready" });
+  }
+  return { ...tokenizerAssets, model };
+}
+
+function loadEngine(): Promise<EngineAssets> {
   if (!assetsPromise) {
-    assetsPromise = Promise.all([loadTokenizer(), WebGPUModel.load()])
-      .then(([tokenizerAssets, model]) => ({ ...tokenizerAssets, model }))
-      .catch((error: unknown) => {
+    const attempt = ++loadAttempt;
+    assetsPromise = loadAssets(attempt).catch((error: unknown) => {
+      if (loadAttempt === attempt) {
         assetsPromise = null;
-        throw error;
-      });
+        console.error("[tiny] Model load failed:", error);
+        setEngineStatus({ phase: "error", message: loadErrorMessage(error) });
+      }
+      throw error;
+    });
   }
   return assetsPromise;
 }
 
 export function preloadEngine(): Promise<void> {
-  return loadAssets().then(() => undefined);
+  return loadEngine().then(() => undefined);
 }
 
 function buildPromptIds(
@@ -179,7 +250,7 @@ export async function* streamReply(
   messages: ChatMessage[],
   options: StreamReplyOptions = {},
 ): AsyncGenerator<string, void, void> {
-  const assets = await loadAssets();
+  const assets = await loadEngine();
   throwIfAborted(options.signal);
 
   const { promptIds, maxNewTokens } = fitPrompt(assets, messages);

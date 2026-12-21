@@ -3,8 +3,11 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
+    "predev": "node scripts/generate-model-manifest.mjs",
     "dev": "next dev",
+    "prebuild": "node scripts/generate-model-manifest.mjs",
     "build": "next build",
+    "prestart": "node scripts/generate-model-manifest.mjs",
     "start": "next start",
     "lint": "eslint"
   },

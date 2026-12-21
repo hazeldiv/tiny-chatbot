@@ -1,0 +1,24 @@
+{
+  "version": "06c916c60db142174b1db4b5ecab256126278f1c0837ebe3f29472bc98bb5db2",
+  "tokenizer": {
+    "url": "/models/tokenizer.json",
+    "bytes": 1843255,
+    "sha256": "969d685bab1df404d3fd3f3d58cd7251e154ce751f7489404b31531a1ecaba3a"
+  },
+  "weights": {
+    "bytes": 160489472,
+    "sha256": "3387a5429c477b024756298b11f7c411840f93142de8e8d9812e6994b2b7ea23",
+    "parts": [
+      {
+        "url": "/models/model-000.bin",
+        "bytes": 80244736,
+        "sha256": "5274f153225817cbe5b774892d8b735280bd834ca81dc2a383ce65e966a5b281"
+      },
+      {
+        "url": "/models/model-001.bin",
+        "bytes": 80244736,
+        "sha256": "b5386e13cb3966726a3965dd2c5b95265e96bfef827b44c03045d371d0c8b73d"
+      }
+    ]
+  }
+}

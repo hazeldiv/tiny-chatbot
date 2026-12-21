@@ -27,11 +27,6 @@ const EMB_FLOATS = VOCAB * HIDDEN;
 const EMB_BYTES = EMB_FLOATS * 4;
 const TOTAL_BYTES = (EMB_OFFSET + EMB_FLOATS) * 4;
 
-const WEIGHT_PARTS = [
-  { url: "/models/model-000.bin", bytes: TOTAL_BYTES / 2 },
-  { url: "/models/model-001.bin", bytes: TOTAL_BYTES / 2 },
-] as const;
-
 const WEIGHTS = {
   g1: 0,
   g2: 384,
@@ -452,10 +447,10 @@ function createBindGroups(
   return { weightedLayer, weightedEmb, qk, cache };
 }
 
-async function downloadWeights(
+function uploadWeights(
   device: GPUDevice,
-  parts: readonly { url: string; bytes: number }[],
-): Promise<GPUBuffer> {
+  parts: readonly Uint8Array<ArrayBuffer>[],
+): GPUBuffer {
   const buffer = device.createBuffer({
     size: TOTAL_BYTES,
     usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
@@ -465,24 +460,14 @@ async function downloadWeights(
 
   try {
     for (const part of parts) {
-      let response: Response;
-      try {
-        response = await fetch(part.url);
-      } catch {
-        throw new Error("Could not load the model weights.");
-      }
-
-      if (!response.ok) {
-        throw new Error("Could not load the model weights.");
-      }
-
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      if (bytes.byteLength !== part.bytes || offset + part.bytes > TOTAL_BYTES) {
+      if (
+        part.byteLength % 4 !== 0 ||
+        offset + part.byteLength > TOTAL_BYTES
+      ) {
         throw new Error("Model weights have an unexpected size.");
       }
-
-      device.queue.writeBuffer(buffer, offset, bytes);
-      offset += part.bytes;
+      device.queue.writeBuffer(buffer, offset, part);
+      offset += part.byteLength;
     }
 
     if (offset !== TOTAL_BYTES) {
@@ -494,6 +479,21 @@ async function downloadWeights(
     buffer.destroy();
     throw error;
   }
+}
+
+export async function requestWebGPUAdapter(): Promise<GPUAdapter> {
+  if (typeof navigator === "undefined" || !navigator.gpu) {
+    throw new Error("WebGPU is not available in this browser.");
+  }
+
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) {
+    throw new Error("No WebGPU adapter was found.");
+  }
+  if (adapter.limits.maxBufferSize < TOTAL_BYTES) {
+    throw new Error("This GPU cannot hold the model weights.");
+  }
+  return adapter;
 }
 
 function applyDecodeGuard(
@@ -650,39 +650,29 @@ export class WebGPUModel {
   }
 
   static async load(
-    parts: readonly { url: string; bytes: number }[] = WEIGHT_PARTS,
+    adapter: GPUAdapter,
+    weightParts: readonly Uint8Array<ArrayBuffer>[],
   ): Promise<WebGPUModel> {
-    if (typeof navigator === "undefined" || !navigator.gpu) {
-      throw new Error("WebGPU is not available in this browser.");
-    }
-
-    const adapter = await navigator.gpu.requestAdapter();
-    if (!adapter) {
-      throw new Error("No WebGPU adapter was found.");
-    }
-    if (adapter.limits.maxBufferSize < TOTAL_BYTES) {
-      throw new Error("This GPU cannot hold the model weights.");
-    }
-
-    const device = await adapter.requestDevice();
-    const weights = await downloadWeights(device, parts);
-    const buffers = createBuffers(device, weights);
-    const layouts = createLayouts(device);
+    let device: GPUDevice | null = null;
 
     try {
+      device = await adapter.requestDevice();
+      const weights = uploadWeights(device, weightParts);
+      const buffers = createBuffers(device, weights);
+      const layouts = createLayouts(device);
       const pipelines = await createPipelines(device, layouts);
       writeStaticParams(device.queue, buffers.params);
       const bindGroups = createBindGroups(device, layouts, buffers);
       return new WebGPUModel(device, buffers, bindGroups, pipelines);
     } catch (error) {
       console.error("[tiny] WebGPU initialization failed:", error);
-      buffers.weights.destroy();
-      buffers.acts.destroy();
-      buffers.kv.destroy();
-      buffers.params.destroy();
-      buffers.state.destroy();
-      buffers.readback.destroy();
-      device.destroy();
+      device?.destroy();
+      if (
+        error instanceof Error &&
+        error.message === "Model weights have an unexpected size."
+      ) {
+        throw error;
+      }
       throw new Error("Could not initialize the WebGPU engine.");
     }
   }
