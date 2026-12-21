@@ -117,6 +117,8 @@ export interface GenerateOptions {
   topK: number;
   topP: number;
   seed: number;
+  repetitionPenalty: number;
+  noRepeatNgram: number;
   signal?: AbortSignal;
 }
 
@@ -494,6 +496,53 @@ async function downloadWeights(
   }
 }
 
+function applyDecodeGuard(
+  logits: Float32Array,
+  history: number[],
+  seen: Uint8Array,
+  repetitionPenalty: number,
+  noRepeatNgram: number,
+): void {
+  if (repetitionPenalty > 1 && history.length > 0) {
+    seen.fill(0);
+    for (const id of history) {
+      seen[id] = 1;
+    }
+    for (let id = 0; id < VOCAB; id += 1) {
+      if (!seen[id]) continue;
+      const value = logits[id];
+      logits[id] = value > 0 ? value / repetitionPenalty : value * repetitionPenalty;
+    }
+  }
+
+  if (noRepeatNgram > 1 && history.length >= noRepeatNgram) {
+    seen.fill(0);
+    const tailLength = noRepeatNgram - 1;
+    const tailStart = history.length - tailLength;
+    let banned = false;
+
+    for (let start = 0; start <= history.length - noRepeatNgram; start += 1) {
+      let match = true;
+      for (let offset = 0; offset < tailLength; offset += 1) {
+        if (history[start + offset] !== history[tailStart + offset]) {
+          match = false;
+          break;
+        }
+      }
+      if (match) {
+        seen[history[start + tailLength]] = 1;
+        banned = true;
+      }
+    }
+
+    if (banned) {
+      for (let id = 0; id < VOCAB; id += 1) {
+        if (seen[id]) logits[id] = -1e30;
+      }
+    }
+  }
+}
+
 function sampleToken(
   logits: Float32Array,
   expScratch: Float64Array,
@@ -586,6 +635,7 @@ export class WebGPUModel {
   private readonly pipelines: Pipelines;
   private readonly logits = new Float32Array(VOCAB);
   private readonly expScratch = new Float64Array(VOCAB);
+  private readonly guardScratch = new Uint8Array(VOCAB);
 
   private constructor(
     device: GPUDevice,
@@ -642,6 +692,7 @@ export class WebGPUModel {
     options: GenerateOptions,
   ): AsyncGenerator<number, void, void> {
     const { signal, stopTokenId, temperature, topK, topP, seed } = options;
+    const { repetitionPenalty, noRepeatNgram } = options;
     if (promptIds.length === 0 || promptIds.length >= CONTEXT) {
       throw new Error("Prompt does not fit the model context.");
     }
@@ -650,6 +701,7 @@ export class WebGPUModel {
     if (maxNewTokens <= 0) return;
 
     const random = createRandom(seed);
+    const history = [...promptIds];
     let pos = 0;
     let logits: Float32Array | null = null;
 
@@ -663,6 +715,14 @@ export class WebGPUModel {
       throwIfAborted(signal);
       if (!logits) return;
 
+      applyDecodeGuard(
+        logits,
+        history,
+        this.guardScratch,
+        repetitionPenalty,
+        noRepeatNgram,
+      );
+
       const token = sampleToken(
         logits,
         this.expScratch,
@@ -674,6 +734,7 @@ export class WebGPUModel {
 
       if (token === stopTokenId) return;
 
+      history.push(token);
       yield token;
 
       if (generated + 1 >= maxNewTokens || pos >= CONTEXT) return;

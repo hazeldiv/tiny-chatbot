@@ -17,6 +17,8 @@ export interface StreamReplyOptions {
   seed?: number;
   temperature?: number;
   maxNewTokens?: number;
+  repetitionPenalty?: number;
+  noRepeatNgram?: number;
 }
 
 const CONTEXT = 1024;
@@ -24,6 +26,8 @@ const MAX_NEW_TOKENS = 96;
 const TEMPERATURE = 0.4;
 const TOP_K = 40;
 const TOP_P = 0.9;
+const REPETITION_PENALTY = 1.2;
+const NO_REPEAT_NGRAM = 4;
 const IM_START_ID = 2;
 const IM_END_ID = 3;
 const TOKENIZER_URL = "/models/tokenizer.json";
@@ -190,6 +194,8 @@ export async function* streamReply(
     topK: TOP_K,
     topP: TOP_P,
     seed: options.seed ?? randomSeed(),
+    repetitionPenalty: options.repetitionPenalty ?? REPETITION_PENALTY,
+    noRepeatNgram: options.noRepeatNgram ?? NO_REPEAT_NGRAM,
     signal: options.signal,
   })) {
     generated.push(tokenId);
